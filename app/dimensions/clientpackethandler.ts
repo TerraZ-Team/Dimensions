@@ -1,5 +1,4 @@
 import Item from './item.js';
-import PacketTypes from './packettypes.js';
 import Client from './client.js';
 import RawPacket from './packets/rawpacket.js';
 import { Command } from './clientcommandhandler.js';
@@ -63,19 +62,27 @@ class ClientPacketHandler {
 
   /* Runs the packet through extension handlers and runs any appropriate handlers of this class */
   public handlePacket(client: Client, rawPacket: RawPacket): Buffer | null {
+    // Only Dimensions can originate proxy control packets.
+    if (rawPacket.packetType === 67) return null;
+    const identity = client.admission?.lockedIdentity;
+    if (identity) {
+      if (rawPacket.packetType === 4 || rawPacket.packetType === 68) {
+        const result = Parser.parse(rawPacket.data,false);
+        if (result.TAG !== 'Ok') { client.disconnect('Invalid identity packet.'); return null; }
+        const p = result._0;
+        if ((p.TAG === 'PlayerInfo' && p._0.name !== identity.name) ||
+            (p.TAG === 'ClientUuid' && p._0.uuid !== identity.uuid)) {
+          client.disconnect('Your connection identity cannot change.');
+          return null;
+        }
+      }
+    }
     let priorHandled: boolean = this.runPriorHandlers(client, rawPacket);
     if (priorHandled) {
       return null;
     }
 
     let handled: boolean = false;
-
-    // The pinned parser predates Terraria329's platform report. It is optional metadata,
-    // never a source of identity. Do not log the platform account fields on malformed input.
-    if (client.version === "Terraria329" && rawPacket.packetType === PacketTypes.PlayerPlatformInfo) {
-      if (!validPlatformReport(rawPacket.data, client.player.id)) return null;
-      return this.runPostHandlers(client, rawPacket) ? null : rawPacket.data;
-    }
 
     const parsedResult = Parser.parse(rawPacket.data, false);
     if (parsedResult.TAG === "Error") {
@@ -261,7 +268,7 @@ class ClientPacketHandler {
 
     // Prevent this being sent too early (causing kicked for invalid operation)
     if (this.currentClient.state !== ClientState.FullyConnected) {
-      this.currentClient.packetQueue.push({ rawPacket });
+      this.currentClient.queuePacketBeforeFullyConnected(rawPacket);
       return true;
     }
 
@@ -328,7 +335,7 @@ class ClientPacketHandler {
 
     // Prevent this being sent too early (causing kicked for invalid operation)
     if (this.currentClient.state !== ClientState.FullyConnected) {
-      this.currentClient.packetQueue.push({ rawPacket });
+      this.currentClient.queuePacketBeforeFullyConnected(rawPacket);
       return true;
     }
 
@@ -338,7 +345,7 @@ class ClientPacketHandler {
   private handleUpdatePlayer(_playerUpdate: PlayerUpdatePacket.t, rawPacket: RawPacket): boolean {
     // Prevent this being sent too early (causing kicked for invalid operation)
     if (this.currentClient.state !== ClientState.FullyConnected) {
-      this.currentClient.packetQueue.push({ rawPacket });
+      this.currentClient.queuePacketBeforeFullyConnected(rawPacket);
       return true;
     }
 
@@ -352,7 +359,7 @@ class ClientPacketHandler {
   private handleUpdateItemDrop(_itemDropUpdate: ItemDropUpdatePacket.t, rawPacket: RawPacket): boolean {
     // Prevent this being sent too early (causing kicked for invalid operation)
     if (this.currentClient.state !== ClientState.FullyConnected) {
-      this.currentClient.packetQueue.push({ rawPacket });
+      this.currentClient.queuePacketBeforeFullyConnected(rawPacket);
       return true;
     }
 
@@ -369,7 +376,7 @@ class ClientPacketHandler {
   private handleUpdateItemOwner(_itemOwner: ItemOwnerPacket.t, rawPacket: RawPacket): boolean {
     // Prevent this being sent too early (causing kicked for invalid operation)
     if (this.currentClient.state !== ClientState.FullyConnected) {
-      this.currentClient.packetQueue.push({ rawPacket });
+      this.currentClient.queuePacketBeforeFullyConnected(rawPacket);
       return true;
     }
 
@@ -421,11 +428,9 @@ class ClientPacketHandler {
   private handlePotentialEarlyPacket(packet: RawPacket): boolean {
     // Prevent this being sent too early (causing kicked for invalid operation)
     if (this.currentClient.state !== ClientState.FullyConnected) {
-      this.currentClient.packetQueue.push({
-        rawPacket: {
-          data: packet.data,
-          packetType: packet.packetType
-        }
+      this.currentClient.queuePacketBeforeFullyConnected({
+        data: packet.data,
+        packetType: packet.packetType
       });
       return true;
     }
@@ -433,26 +438,6 @@ class ClientPacketHandler {
     return false;
   }
 
-}
-
-// Slot, platform, .NET length-prefixed account id, optional Nintendo display name, host flag.
-function validPlatformReport(data: Buffer, slot: number): boolean {
-  if (data.length < 7 || data.readUInt16LE(0) !== data.length ||
-      data[2] !== PacketTypes.PlayerPlatformInfo || data[3] !== slot || data[4] > 7) return false;
-  let offset = 5;
-  const fields = data[4] === 5 ? 2 : 1;
-  for (let field = 0; field < fields; field++) {
-    let length = 0;
-    for (let shift = 0; ; shift += 7) {
-      if (shift > 14 || offset >= data.length) return false;
-      const part = data[offset++];
-      length |= (part & 127) << shift;
-      if ((part & 128) === 0) break;
-    }
-    offset += length;
-    if (offset >= data.length) return false;
-  }
-  return offset + 1 === data.length && data[offset] <= 1;
 }
 
 export default ClientPacketHandler;

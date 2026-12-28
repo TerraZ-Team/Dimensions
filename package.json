@@ -1,7 +1,8 @@
 {
   "name": "@popstarfreas/dimensions",
-  "version": "7.0.0-alpha.3",
+  "version": "7.4.0-alpha.3",
   "type": "module",
+  "packageManager": "pnpm@10.29.3",
   "repository": {
     "type": "git",
     "url": "git://github.com/popstarfreas/Dimensions.git"
@@ -43,7 +44,10 @@
   },
   "scripts": {
     "start": "cd ./build && node ./index.js",
-    "build": "tsc -p ./",
+    "build": "tsc -p ./ && npm run build:native",
+    "build:ts": "tsc -p ./",
+    "build:native": "node-gyp rebuild -C native-addon",
+    "native:prebuild": "cd native-addon && prebuildify --napi --strip",
     "bstart": "npm run build && npm run start",
     "bstart-debug": "npm run build && cd ./build && node-debug ./index.js && cd ../",
     "test": "npm run build && jasmine --config=jasmine.json",
@@ -54,25 +58,26 @@
   "license": "ISC",
   "dependencies": {
     "@popstarfreas/packetfactory": "^7.2.3",
-    "@rescript/runtime": "^12.0.0",
-    "glob": "^11.0.3",
+    "@rescript/runtime": "^12.3.0",
+    "glob": "^13.0.6",
+    "node-gyp-build": "^4.8.4",
     "redis": "^3.1.2",
-    "terraria-packet": "github:popstarfreas/rescript-terrariapacket#b8a0d9d67b4fe7c29bacebd11a5ba68a9c57dcaa",
+    "terraria-packet": "github:popstarfreas/rescript-terrariapacket#19777313347cb64389400065ddb448c60bafaf10",
     "utf8": "^3.0.0",
-    "uuid": "^11.1.0",
-    "winston": "^3.17.0",
-    "yaml": "^2.8.1"
+    "uuid": "^14.0.1",
+    "winston": "^3.19.0",
+    "yaml": "^2.9.0"
   },
   "devDependencies": {
-    "@types/glob": "^9.0.0",
-    "@types/jasmine": "^3.4.0",
-    "@types/mitm": "^1.3.2",
-    "@types/node": "^24.0.14",
+    "@types/jasmine": "^6.0.0",
+    "@types/mitm": "^1.3.8",
+    "@types/node": "^24.12.3",
     "@types/redis": "^2.8.32",
-    "@types/utf8": "^3.0.0",
-    "@types/uuid": "^10.0.0",
-    "jasmine": "^3.4.0",
+    "@types/utf8": "^3.0.3",
+    "jasmine": "^6.3.0",
     "mitm": "^1.7.3",
-    "typescript": "^5.8.3"
+    "node-gyp": "^12.4.0",
+    "prebuildify": "^6.0.1",
+    "typescript": "^6.0.3"
   }
 }

@@ -1,4 +1,4 @@
-import * as http from 'http';
+import * as https from 'node:https';
 import * as util from 'node:util';
 import * as url from 'node:url';
 import { EnabledBlackList as BlacklistConfiguration } from './configloader.js';
@@ -13,6 +13,7 @@ interface BlacklistOkResponse {
 }
 
 type BlacklistResponse = ["Ok", BlacklistOkResponse] | ["Forbidden"];
+export const BLACKLIST_REQUEST_TIMEOUT_MS = 10_000;
 
 /**
  * This is the built-in dimensions blacklist integration. It is built for Dark Gaming's API but you can
@@ -22,7 +23,7 @@ type BlacklistResponse = ["Ok", BlacklistOkResponse] | ["Forbidden"];
  * criteria. This criteria could be if an IP is a VPN, Server or Proxy.
  */
 class Blacklist {
-    constructor(private configuration: BlacklistConfiguration) {
+    constructor(private configuration: BlacklistConfiguration, private getRequest: typeof https.get = https.get) {
     }
     /**
      * Checks whether or not an IP address is a host IP (and is therefore blocked)
@@ -33,7 +34,7 @@ class Blacklist {
     public checkInformation(name: string, ip: string, uuid: string): Promise<boolean> {
         return new Promise<boolean>((resolve: (isHostIp: boolean) => void, reject) => {
             const requestUrl = url.parse(url.format({
-                protocol: 'http',
+                protocol: 'https',
                 hostname: this.configuration.hostname,
                 pathname: this.configuration.path,
                 query: {
@@ -42,10 +43,17 @@ class Blacklist {
                     uuid: uuid
                 }
             }));
-            http.get({
+            if (requestUrl.hostname === null || requestUrl.path === null) {
+                reject(new Error("Invalid blacklist request URL"));
+                return;
+            }
+
+            const req = this.getRequest({
+                protocol: requestUrl.protocol,
                 hostname: requestUrl.hostname,
                 port: this.configuration.port,
                 path: requestUrl.path,
+                timeout: BLACKLIST_REQUEST_TIMEOUT_MS,
                 headers: {
                     token: this.configuration.apiKey
                 }
@@ -58,14 +66,19 @@ class Blacklist {
                 res.on("end", () => {
                     this.parseResponse(data, resolve, reject);
                 });
-            }).on('error', (e) => {
+            });
+
+            req.on('timeout', () => {
+                req.destroy(new Error(`Blacklist request timed out after ${BLACKLIST_REQUEST_TIMEOUT_MS}ms`));
+            });
+            req.on('error', (e) => {
                 reject(e);
             });
         });
     }
 
     /**
-     * Parses a response from the http-based blacklist
+     * Parses a response from the HTTPS-based blacklist
      * 
      * @param ip The ip that was checked
      * @param data The data that was returned in the response

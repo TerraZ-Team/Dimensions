@@ -86,15 +86,38 @@ export interface RestApi {
   response?: RestApiResponse;
 }
 
+export interface UnvalidatedTcpRttOptions {
+  enabled?: boolean;
+  sampleIntervalMs?: number;
+  exportToServers?: boolean;
+  restApiEndpoint?: boolean;
+  pingCommandPassThrough?: boolean;
+}
+
+export interface TcpRttOptions {
+  enabled: boolean;
+  sampleIntervalMs: number;
+  exportToServers: boolean;
+  restApiEndpoint: boolean;
+  pingCommandPassThrough: boolean;
+}
+
 export interface ConnectionLimit {
   enabled: boolean;
   connectionLimitPerIP: number;
   kickReason: string;
 }
 
+export interface UnvalidatedConnectionRateLimit {
+  enabled: boolean;
+  connectionRateLimitPerIP: number;
+  connectionRateLimitWindowSeconds?: number;
+}
+
 export interface ConnectionRateLimit {
   enabled: boolean;
   connectionRateLimitPerIP: number;
+  connectionRateLimitWindowSeconds: number;
 }
 
 export interface RedisConfig {
@@ -142,14 +165,17 @@ export interface UnvalidatedConfigOptions {
   blacklist: UnvalidatedBlackList;
   log: LogOptions;
   connectionLimit: ConnectionLimit;
-  connectionRateLimit: ConnectionRateLimit;
+  connectionRateLimit: UnvalidatedConnectionRateLimit;
   redis: RedisConfig;
+  tcpRtt?: UnvalidatedTcpRttOptions;
+  admissionExtension?: string;
   nameChanges?: NameChanges;
   language?: string;
   languageOverrides?: Language.LanguagePhrasesOverrides;
   debuffOnSwitch?: UnvalidatedDebuffOnSwitch;
   disconnectOnKick?: DisconnectOnKick;
   hotReload?: boolean;
+  drainOnSigterm?: boolean;
 }
 
 export interface ConfigOptions {
@@ -163,11 +189,14 @@ export interface ConfigOptions {
   connectionLimit: ConnectionLimit;
   connectionRateLimit: ConnectionRateLimit;
   redis: RedisConfig;
+  tcpRtt: TcpRttOptions;
+  admissionExtension?: string;
   nameChanges?: NameChanges;
   language: Language.LanguageDefinition,
   debuffOnSwitch: DebuffOnSwitch;
   disconnectOnKick: DisconnectOnKick;
   hotReload: boolean;
+  drainOnSigterm?: boolean;
 }
 
 export interface UnvalidatedConfig {
@@ -221,23 +250,52 @@ function validateConfig(unvalidatedConfig: UnvalidatedConfig): Config {
   const debuffOnSwitch = { enabled: true, buffTypes: [ /* Webbed */ 149, /* Stoned */ 156], debuffTimeInSeconds: 5 }
   const disconnectOnKick: DisconnectOnKick = { type: "never" };
   const blacklist: BlackList = { enabled: false };
+  const tcpRtt: TcpRttOptions = {
+    enabled: unvalidatedConfig.options.tcpRtt?.enabled ?? false,
+    sampleIntervalMs: unvalidatedConfig.options.tcpRtt?.sampleIntervalMs ?? 2000,
+    exportToServers: unvalidatedConfig.options.tcpRtt?.exportToServers ?? true,
+    restApiEndpoint: unvalidatedConfig.options.tcpRtt?.restApiEndpoint ?? true,
+    pingCommandPassThrough: unvalidatedConfig.options.tcpRtt?.pingCommandPassThrough ?? false,
+  };
+  const connectionRateLimit: ConnectionRateLimit = {
+    ...unvalidatedConfig.options.connectionRateLimit,
+    connectionRateLimitWindowSeconds: unvalidatedConfig.options.connectionRateLimit.connectionRateLimitWindowSeconds ?? 1,
+  };
   let validatedConfig: Config = {
     servers: unvalidatedConfig.servers,
     options: {
       ...unvalidatedConfig.options,
+      admissionExtension: unvalidatedConfig.options.admissionExtension,
       blacklist,
+      connectionRateLimit,
+      tcpRtt,
       debuffOnSwitch,
       disconnectOnKick,
       language: Language.english,
       hotReload: unvalidatedConfig.options.hotReload ?? false,
+      drainOnSigterm: unvalidatedConfig.options.drainOnSigterm ?? false,
     },
   };
 
   try {
+    assert.ok(typeof validatedConfig.options.drainOnSigterm === "boolean", "drainOnSigterm must be a boolean");
+    if (unvalidatedConfig.options.admissionExtension !== undefined) {
+      assert.ok(typeof unvalidatedConfig.options.admissionExtension === "string" && unvalidatedConfig.options.admissionExtension.trim(), "admissionExtension requires an extension name");
+    }
     if (typeof unvalidatedConfig.options.nameChanges !== "undefined") {
       assert.ok(unvalidatedConfig.options.nameChanges.mode === "legacy" || unvalidatedConfig.options.nameChanges.mode === "rewrite", "nameChanges.mode must be either 'legacy' or 'rewrite'");
       assert.ok(Array.isArray(unvalidatedConfig.options.nameChanges.exclusions), "nameChanges.exclusions must be an array");
     }
+
+    assert.ok(
+      Number.isFinite(connectionRateLimit.connectionRateLimitWindowSeconds) && connectionRateLimit.connectionRateLimitWindowSeconds > 0,
+      "connectionRateLimit.connectionRateLimitWindowSeconds must be greater than 0"
+    );
+
+    assert.ok(
+      Number.isFinite(tcpRtt.sampleIntervalMs) && tcpRtt.sampleIntervalMs > 0,
+      "tcpRtt.sampleIntervalMs must be greater than 0"
+    );
 
     if (typeof unvalidatedConfig.options.debuffOnSwitch !== "undefined") {
       if (!unvalidatedConfig.options.debuffOnSwitch.enabled) {

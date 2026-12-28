@@ -1,8 +1,9 @@
 import * as fs from 'fs';
+import type { Socket } from 'node:net';
 import * as redis from 'redis';
 import ErrorHelper from './errorhelper.js';
 import RoutingServer from './routingserver.js';
-import ListenServerArgs from './listenserverargs.js';
+import ListenServerArgs, { ConnectionRateLimitEntry } from './listenserverargs.js';
 import ListenServer from './listenserver.js';
 import { ConfigSettings, ConfigOptions, reloadConfig, usingOldConfig, oldConfigFilePath, configurationDirectory } from './configloader.js';
 import ClientCommandHandler from './clientcommandhandler.js';
@@ -18,6 +19,7 @@ import Blacklist from './blacklist.js';
 import { Dictionary } from './dictionary.js';
 import * as winston from 'winston';
 import { pathToFileURL } from 'url';
+import TcpRttMonitor from './tcprtt/tcprttmonitor.js';
 
 async function importFresh(modulePath: string): Promise<any> {
   const url = pathToFileURL(modulePath).href;
@@ -37,11 +39,15 @@ class Dimensions {
   private logging: winston.Logger;
   private blacklist?: Blacklist;
   private connectionsTracker: Map<string, number> = new Map();
-  private connectRateTracker: Map<string, number> = new Map();
+  private connectRateTracker: Map<string, ConnectionRateLimitEntry> = new Map();
   private extensionStorage: Map<string, any> = new Map();
+  private closed = false;
+  private draining?: Promise<void>;
+  private configWatcher?: fs.FSWatcher;
   private hotReloadTimeout: NodeJS.Timeout | null = null;
+  private tcpRttMonitor: TcpRttMonitor;
 
-  private constructor(logging: winston.Logger) {
+  private constructor(logging: winston.Logger, private readonly workerPort?: number) {
     this.options = ConfigSettings.options;
     this.logging = logging;
     if (this.options.blacklist.enabled) {
@@ -57,15 +63,24 @@ class Dimensions {
     };
 
     this.globalTracking = {
-      names: {}
+      names: {},
+      tcpRtt: {
+        clients: {}
+      }
     };
+    this.tcpRttMonitor = new TcpRttMonitor(this.globalTracking, this.handlers, this.options.tcpRtt, this.logging);
   }
 
-  public static async create(logging: winston.Logger): Promise<Dimensions> {
-    const instance = new Dimensions(logging);
+  public static async create(logging: winston.Logger, workerPort?: number): Promise<Dimensions> {
+    const instance = new Dimensions(logging, workerPort);
+    instance.checkWorkerConfig(ConfigSettings);
 
     await Extensions.loadExtensions(instance.handlers.extensions, instance.listenServers, instance.options.log, instance.logging, instance.extensionStorage);
 
+    const provider = instance.options.admissionExtension;
+    if (workerPort !== undefined && provider && typeof instance.handlers.extensions[provider]?.admitClient !== 'function') {
+      throw new Error('The configured worker admission extension did not load.');
+    }
     if (typeof instance.options.redis !== "undefined" && instance.options.redis.enabled) {
       instance.setupRedis();
     }
@@ -74,7 +89,7 @@ class Dimensions {
 
     // Starts a new RestAPI server. This mimics the status output of tShock's RestAPI and puts in the total count and all player names from all Dimensions
     if (instance.options.restApi.enabled) {
-      instance.restApi = new RestApi(instance.options.restApi.port, instance.globalTracking, instance.serversDetails, instance.servers, instance.options.restApi.response, instance.logging);
+      instance.restApi = new RestApi(instance.options.restApi.port, instance.globalTracking, instance.serversDetails, instance.servers, instance.options.restApi.response, instance.logging, instance.options.tcpRtt.restApiEndpoint);
     }
 
     if (instance.options.hotReload) {
@@ -82,6 +97,28 @@ class Dimensions {
     }
 
     return instance;
+  }
+
+  private checkWorkerConfig(config: typeof ConfigSettings): void {
+    if (this.workerPort === undefined) return;
+    const entries = config.servers.filter(s => 'listenPort' in s);
+    if (config.options.restApi.enabled || entries.length !== 1 ||
+        !('listenPort' in entries[0]) || entries[0].listenPort !== this.workerPort ||
+        !entries[0].routingServers.length || config.options.admissionExtension !== this.options.admissionExtension) {
+      throw new Error('A socket worker needs one matching game listener, unchanged admission, and REST disabled.');
+    }
+  }
+
+  public acceptSocket(socket: Socket): void {
+    if (this.closed || this.draining || this.workerPort === undefined) {
+      socket.destroy();
+      return;
+    }
+    this.listenServers[this.workerPort].accept(socket);
+  }
+
+  public get extensionNames(): string[] {
+    return Object.keys(this.handlers.extensions);
   }
 
   private setupHotReload(): void {
@@ -92,7 +129,7 @@ class Dimensions {
       configPath = configurationDirectory;
     }
     try {
-      fs.watch(configPath, () => {
+      this.configWatcher = fs.watch(configPath, () => {
         if (this.hotReloadTimeout) {
           clearTimeout(this.hotReloadTimeout);
         }
@@ -146,6 +183,7 @@ class Dimensions {
       const listenKey = server.listenPort;
       const args: ListenServerArgs = {
         blacklist: this.blacklist,
+        socketWorker: this.workerPort !== undefined,
         globalHandlers: this.handlers,
         globalTracking: this.globalTracking,
         info: server,
@@ -154,7 +192,8 @@ class Dimensions {
         servers: this.servers,
         serversDetails: this.serversDetails,
         connectionsTracker: this.connectionsTracker,
-        connectRateTracker: this.connectRateTracker
+        connectRateTracker: this.connectRateTracker,
+        tcpRttMonitor: this.tcpRttMonitor
       };
       this.listenServers[listenKey] = new ListenServer(args);
     }
@@ -174,6 +213,7 @@ class Dimensions {
 
   /* Handles commands received by the subscribed Redis channel */
   private handleCommand(cmd: string): void {
+    if (this.draining || this.closed) return;
     switch (cmd) {
       case "players":
         this.printServerCounts();
@@ -296,11 +336,14 @@ class Dimensions {
    * of each individual dimension to the appropriate listenserver, and will destroy any listenservers
    * that no longer should exist, and starts up new ones on the specified ports from the config */
   private reloadServers(): void {
+    if (this.draining || this.closed) return;
     try {
-      let ConfigSettings = reloadConfig()
+      const ConfigSettings = reloadConfig();
+      this.checkWorkerConfig(ConfigSettings);
       if (ConfigSettings.options.restApi.enabled) {
-        this.restApi?.handleReload(ConfigSettings.options.restApi.port);
+        this.restApi?.handleReload(ConfigSettings.options.restApi.port, ConfigSettings.options.tcpRtt.restApiEndpoint);
       }
+      this.tcpRttMonitor.updateOptions(ConfigSettings.options.tcpRtt);
 
       let currentRoster: Dictionary<number> = {};
       let runAfterFinished: Array<ReloadTask> = [];
@@ -350,6 +393,7 @@ class Dimensions {
       for (let i: number = 0; i < runAfterFinished.length; i++) {
         args = {
           blacklist: this.blacklist,
+          socketWorker: this.workerPort !== undefined,
           globalHandlers: this.handlers,
           globalTracking: this.globalTracking,
           info: runAfterFinished[i].server,
@@ -358,7 +402,8 @@ class Dimensions {
           servers: this.servers,
           serversDetails: this.serversDetails,
           connectionsTracker: this.connectionsTracker,
-          connectRateTracker: this.connectRateTracker
+          connectRateTracker: this.connectRateTracker,
+          tcpRttMonitor: this.tcpRttMonitor
         };
         this.listenServers[runAfterFinished[i].key] = new ListenServer(args);
         for (let j: number = 0; j < runAfterFinished[i].server.routingServers.length; j++) {
@@ -377,7 +422,36 @@ class Dimensions {
     this.logging.info("Reloaded Config.");
   }
 
+  private stopHotReload(): void {
+    this.configWatcher?.close();
+    this.configWatcher = undefined;
+    if (this.hotReloadTimeout) clearTimeout(this.hotReloadTimeout);
+  }
+
+  /** Stop accepting players, keeping handlers and routes alive for existing sockets. */
+  public drain(): Promise<void> {
+    if (this.draining) return this.draining;
+    if (this.closed) return Promise.resolve();
+
+    this.stopHotReload();
+    const listeners = Object.values(this.listenServers);
+    const clients = listeners.reduce((count, server) => count + server.clients.length + server.checkingClients.length, 0);
+    this.logging.info(`Draining ${listeners.length} listener(s) with ${clients} active or pending client(s).`);
+    this.draining = Promise.all(listeners.map(server => server.drain())).then(() => {
+      this.logging.info("All game connections drained.");
+      this.close();
+    });
+    return this.draining;
+  }
+
   public close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.stopHotReload();
+    for (const details of Object.values(this.serversDetails)) {
+      if (details.disabledTimeout) clearTimeout(details.disabledTimeout);
+    }
+
     if (typeof this.redisClient !== "undefined") {
       this.redisClient.quit();
     }
@@ -386,6 +460,7 @@ class Dimensions {
       this.restApi.close();
     }
 
+    this.tcpRttMonitor.close();
     this.unloadExtensions();
 
     Object.values(this.listenServers).forEach(server => server.shutdown());

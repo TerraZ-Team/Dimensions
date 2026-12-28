@@ -37,16 +37,24 @@ options:
       terrariaServerPort: 7777
       hasServerPassword: false
       maxPlayers: 400
-      version: "1.4.3.6"
+      version: "1.4.6"
+
+  # Measures proxy-to-client TCP RTT when enabled.
+  tcpRtt:
+    enabled: false
+    sampleIntervalMs: 2000
+    exportToServers: true
+    restApiEndpoint: true
+    pingCommandPassThrough: false
 
   # Whether or not to block invisibility buff
   blockInvis: false
 
-  # Whether or not to use a blacklist (http service)
+  # Whether or not to use a blacklist (HTTPS service)
   blacklist:
     enabled: false
     hostname: "127.0.0.1"
-    port: 19222
+    port: 443
     apiKey: ""
     path: "/blacklisted"
     errorPolicy: "AllowJoining"
@@ -80,7 +88,8 @@ options:
   # Whether to limit creation of connections
   connectionRateLimit:
     enabled: false
-    connectionRateLimitPerIP: 10
+    connectionRateLimitPerIP: 1
+    connectionRateLimitWindowSeconds: 10
 
   # Whether to use redis for detached reloading
   redis:
@@ -96,7 +105,8 @@ options:
   # Options: english, en, 汉语, zn
   language: "english"
 
-  # Override specific messages from the chosen language
+  # Override specific messages from the chosen language, such as
+  # close, connectionRateLimitExceeded, or noServersAvailable
   languageOverrides: {}
 
   # Debuff settings when switching dimensions

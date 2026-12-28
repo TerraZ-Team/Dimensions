@@ -18,13 +18,25 @@ import BlacklistCheckClient from './blacklistcheckclient.js';
 import * as winston from 'winston';
 import { RawSocketWriteContext, RawSocketWriteReason } from './extension/index.js';
 import { DisconnectPacket, StatusPacket } from 'terraria-packet';
+import { ConnectionRateLimitEntry } from './listenserverargs.js';
+import {
+  DisconnectReason,
+  DisconnectReasonCodes,
+  formatDisconnectReason,
+  makeDisconnectReason,
+} from './disconnectreason.js';
+import TcpRttMonitor from './tcprtt/tcprttmonitor.js';
+
+const FORCE_SOCKET_CLOSE_TIMEOUT_MS = 3000;
+// Allow a two-minute interactive approval plus time for the initial and final requests.
+const ADMISSION_TIMEOUT_MS = 130_000;
 
 /**
  * Listens on a specified port and routes users balancing amounts between routing servers it handles
  */
 export class ListenServer {
   public clients: Client[];
-  /** The clients that are currently being checked for whether they are blacklisted */
+  /** Sockets waiting for the blacklist or an admission extension. */
   public checkingClients: BlacklistCheckClient[];
   public servers: { [id: string]: RoutingServer };
   private options: ConfigOptions;
@@ -32,12 +44,15 @@ export class ListenServer {
   private routingServers: RoutingServer[];
   private serversDetails: { [id: string]: ServerDetails };
   private globalHandlers: GlobalHandlers;
-  private server: Net.Server;
+  private server?: Net.Server;
   private globalTracking: GlobalTracking;
   private logging: winston.Logger;
   private blacklist?: Blacklist;
   private connectionsTracker: Map<string, number>;
-  private connectRateTracker: Map<string, number>;
+  private connectRateTracker: Map<string, ConnectionRateLimitEntry>;
+  private tcpRttMonitor?: TcpRttMonitor;
+  private openClientSockets = 0;
+  private onClientsClosed?: () => void;
   private limiterInterval: NodeJS.Timeout | null = null;
 
   ServerHandleError: (error: Error) => void;
@@ -57,6 +72,7 @@ export class ListenServer {
     this.blacklist = args.blacklist;
     this.connectionsTracker = args.connectionsTracker;
     this.connectRateTracker = args.connectRateTracker;
+    this.tcpRttMonitor = args.tcpRttMonitor;
 
     for (var i = 0; i < this.routingServers.length; i++) {
       this.serversDetails[this.routingServers[i].name] = {
@@ -71,28 +87,43 @@ export class ListenServer {
     this.ServerHandleError = this.handleError.bind(this);
     this.ServerHandleStart = this.handleStart.bind(this);
 
-    // Listen Server
-    this.server = Net.createServer();
-    this.server.on('connection', (socket) => {
-      this.handleSocket(socket)
-        .catch((e) => {
-          if (this.options.log.clientError) {
-            this.logging.error(`Socket Error: ${ErrorHelper.toMessage(e)}`);
-          }
-        });
-    });
-    this.server.listen(this.port, this.ServerHandleStart);
-    this.server.on('error', this.ServerHandleError);
+    if (!args.socketWorker) {
+      this.server = Net.createServer(socket => this.accept(socket));
+      this.server.on('error', this.ServerHandleError);
+      this.server.listen(this.port, this.ServerHandleStart);
+    }
 
     if (this.options.connectionRateLimit.enabled) {
       this.startConnectionRateLimitTimer();
     }
   }
 
+  /** A worker receives paused sockets over IPC, without ever binding a game port. */
+  public accept(socket: Net.Socket): void {
+    this.openClientSockets++;
+    socket.once('close', () => {
+      if (--this.openClientSockets === 0) this.onClientsClosed?.();
+    });
+    this.handleSocket(socket).then(() => {
+      if (!this.server && !socket.destroyed) socket.resume();
+    }).catch(e => {
+      if (this.options.log.clientError) this.logging.error(`Socket Error: ${ErrorHelper.toMessage(e)}`);
+      socket.destroy();
+    });
+  }
+
   private startConnectionRateLimitTimer() {
     this.limiterInterval = setInterval(() => {
-      this.connectRateTracker.clear();
+      this.clearExpiredConnectionRateLimitEntries();
     }, 1000);
+  }
+
+  private clearExpiredConnectionRateLimitEntries(now = Date.now()): void {
+    for (const [ip, entry] of this.connectRateTracker) {
+      if (entry.expiresAtMs <= now) {
+        this.connectRateTracker.delete(ip);
+      }
+    }
   }
 
   /**
@@ -155,6 +186,19 @@ export class ListenServer {
     }
   }
 
+  /** net.Server also waits for connections still in admission or switching routes. */
+  public drain(): Promise<void> {
+    return new Promise(resolve => {
+      // A worker has no net.Server. In both modes wait through the final disconnect hooks.
+      const waitForSockets = () => {
+        if (this.openClientSockets === 0) resolve();
+        else this.onClientsClosed = resolve;
+      };
+      if (this.server) this.server.close(waitForSockets);
+      else waitForSockets();
+    });
+  }
+
   /**
    * Destroys all client sockets connected, removing any listeners and resets counts for any servers
    */
@@ -164,11 +208,13 @@ export class ListenServer {
       this.clients[i].server.socket.removeListener('data', this.clients[i].ServerHandleData);
       this.clients[i].server.socket.removeListener('error', this.clients[i].ServerHandleError);
       this.clients[i].server.socket.removeListener('close', this.clients[i].ServerHandleClose);
+      this.tcpRttMonitor?.unregister(this.clients[i]);
       this.clients[i].disconnect(this.options.language.phrases.close);
     }
     this.clients = [];
-    this.server.removeListener('error', this.ServerHandleError);
-    this.server.close();
+    for (const pending of this.checkingClients) pending.close();
+    this.server?.removeListener('error', this.ServerHandleError);
+    if (this.server?.listening) this.server.close();
 
     // Reset counts
     let details: ServerDetails;
@@ -193,12 +239,12 @@ export class ListenServer {
    * Writes to a socket with extension hook support.
    * Used for writes that occur before a Client object exists.
    */
-  private writeToSocketWithHooks(
+  private prepareSocketPacketWithHooks(
     socket: Net.Socket,
     packet: Buffer,
     reason: RawSocketWriteContext['reason'],
     clientArgs?: ClientArgs
-  ): boolean {
+  ): { context: RawSocketWriteContext, packetWrapper: { packet: Buffer } } | null {
     const context: RawSocketWriteContext = {
       socket: socket,
       remoteAddress: socket.remoteAddress,
@@ -213,7 +259,7 @@ export class ListenServer {
         try {
           const blocked = extension.rawSocketWritePreHandler(context, packetWrapper);
           if (blocked) {
-            return false;
+            return null;
           }
         } catch (error) {
           if (this.options.log.extensionError) {
@@ -225,9 +271,13 @@ export class ListenServer {
       }
     }
 
-    // Perform the write
-    socket.write(packetWrapper.packet);
+    return { context, packetWrapper };
+  }
 
+  private runRawSocketWritePostHandlers(
+    context: RawSocketWriteContext,
+    packetWrapper: { packet: Buffer }
+  ): void {
     // Run post-handlers
     for (const extension of Object.values(this.globalHandlers.extensions)) {
       if (extension.rawSocketWritePostHandler) {
@@ -242,8 +292,6 @@ export class ListenServer {
         }
       }
     }
-
-    return true;
   }
 
   /**
@@ -255,26 +303,72 @@ export class ListenServer {
   private disconnectClient(
     socket: Net.Socket,
     reason: string,
-    hookReason: RawSocketWriteContext['reason'] = RawSocketWriteReason.Other
+    hookReason: RawSocketWriteContext['reason'] = RawSocketWriteReason.Other,
+    disconnectReason: DisconnectReason = makeDisconnectReason(DisconnectReasonCodes.RawSocketDisconnect, reason)
   ): void {
     let kickPacket = DisconnectPacket.toBuffer({
       reason: new NetworkText(0, reason)
     })
 
     if (!socket.destroyed) {
+      const ip = socket.remoteAddress;
+      this.logDimensionsDisconnect(ip, "pre-client", "unknown", disconnectReason);
+
       switch (kickPacket.TAG) {
         case "Ok":
-          this.writeToSocketWithHooks(socket, kickPacket._0, hookReason);
+          const prepared = this.prepareSocketPacketWithHooks(socket, kickPacket._0, hookReason);
+          if (prepared === null) {
+            socket.destroy();
+            return;
+          }
+
+          const forceCloseTimeout = setTimeout(() => {
+            if (!socket.destroyed) {
+              socket.destroy();
+            }
+          }, FORCE_SOCKET_CLOSE_TIMEOUT_MS);
+          forceCloseTimeout.unref?.();
+          socket.once('close', () => {
+            clearTimeout(forceCloseTimeout);
+          });
+
+          if (socket.writable) {
+            const packet = this.withPreDisconnectStatusClear(prepared.packetWrapper.packet, hookReason);
+            socket.end(packet);
+            this.runRawSocketWritePostHandlers(prepared.context, prepared.packetWrapper);
+          } else {
+            socket.destroy();
+          }
           break;
         case "Error":
           this.logging.error(`Error creating disconnect packet: ${kickPacket._0}`);
+          socket.destroy();
           break;
       }
+    }
+  }
 
-      // Allow time for client to receive and process kick packet
-      setTimeout(() => {
-        socket.destroy();
-      }, 1000);
+  private withPreDisconnectStatusClear(packet: Buffer, hookReason: RawSocketWriteContext['reason']): Buffer {
+    if (hookReason !== RawSocketWriteReason.BlacklistCheck) {
+      return packet;
+    }
+
+    const statusPacket = StatusPacket.toBuffer({
+      max: 0,
+      text: new NetworkText(0, ""),
+      flags: {
+        hideStatusTextPercent: true,
+        statusTextHasShadows: false,
+        runCheckBytes: false
+      }
+    });
+
+    switch (statusPacket.TAG) {
+      case "Ok":
+        return Buffer.concat([statusPacket._0, packet]);
+      case "Error":
+        this.logging.error(`Error creating status clear packet: ${statusPacket._0}`);
+        return packet;
     }
   }
 
@@ -306,7 +400,7 @@ export class ListenServer {
     const socketIp = socket.remoteAddress;
 
     if (this.options.connectionLimit.enabled && this.enforceConnectionLimit(socket)) {
-      socket.removeAllListeners();
+      socket.removeAllListeners('data');
       return;
     }
 
@@ -316,7 +410,7 @@ export class ListenServer {
       if (this.options.connectionLimit.enabled && typeof socketIp !== "undefined") {
         this.decrementConnectionTracker(socketIp);
       }
-      socket.removeAllListeners();
+      socket.removeAllListeners('data');
       return;
     }
 
@@ -372,7 +466,11 @@ export class ListenServer {
         this.disconnectClient(
           socket,
           StringUtils.format(this.options.connectionLimit.kickReason, this.options.connectionLimit.connectionLimitPerIP),
-          RawSocketWriteReason.ConnectionLimitExceeded
+          RawSocketWriteReason.ConnectionLimitExceeded,
+          makeDisconnectReason(
+            DisconnectReasonCodes.ConnectionLimitExceeded,
+            `connection limit exceeded: ${this.options.connectionLimit.connectionLimitPerIP}`
+          )
         );
         connectionDropped = true;
       } else {
@@ -391,16 +489,34 @@ export class ListenServer {
     if (typeof ip === "undefined") {
       return connectionDropped;
     }
-    const count = this.connectRateTracker.get(ip);
-    if (typeof count !== "undefined") {
-      if (count + 1 > this.options.connectionRateLimit.connectionRateLimitPerIP) {
-        socket.destroy();
-        connectionDropped = true;
-      } else {
-        this.connectRateTracker.set(ip, count + 1);
-      }
+
+    const now = Date.now();
+    const windowMs = this.options.connectionRateLimit.connectionRateLimitWindowSeconds * 1000;
+    const countLimit = this.options.connectionRateLimit.connectionRateLimitPerIP;
+    const countWindow = `${countLimit}/${this.options.connectionRateLimit.connectionRateLimitWindowSeconds}s`;
+    const entry = this.connectRateTracker.get(ip);
+
+    if (typeof entry === "undefined" || entry.expiresAtMs <= now) {
+      this.connectRateTracker.set(ip, {
+        count: 1,
+        expiresAtMs: now + windowMs,
+      });
+      return connectionDropped;
+    }
+
+    if (entry.count + 1 > countLimit) {
+      this.disconnectClient(
+        socket,
+        this.options.language.phrases.connectionRateLimitExceeded,
+        RawSocketWriteReason.Other,
+        makeDisconnectReason(
+          DisconnectReasonCodes.ConnectionRateLimitExceeded,
+          `connection rate limit exceeded: ${countWindow}`
+        )
+      );
+      connectionDropped = true;
     } else {
-      this.connectRateTracker.set(ip, 1);
+      entry.count += 1;
     }
 
     return connectionDropped;
@@ -415,7 +531,12 @@ export class ListenServer {
     let chosenServer: RoutingServer | null = this.chooseServer();
     if (chosenServer === null) {
       this.logging.warn(`No servers available for ListenServer[Port: ${this.port}]`);
-      socket.destroy();
+      this.disconnectClient(
+        socket,
+        this.options.language.phrases.noServersAvailable,
+        RawSocketWriteReason.Other,
+        makeDisconnectReason(DisconnectReasonCodes.NoServersAvailable, "no routing servers available")
+      );
       if (typeof socketIp !== "undefined") {
         this.decrementConnectionTracker(socketIp);
       }
@@ -439,63 +560,144 @@ export class ListenServer {
       logging: this.logging
     };
 
-    // When the blacklist is enabled, clients must first send their initial data
-    // and then get checked before they are allowed to connect to a server
-    if (this.options.blacklist.enabled && this.blacklist) {
+    const providerName = this.options.admissionExtension;
+    const provider = providerName === undefined ? undefined : this.globalHandlers.extensions[providerName];
+    const admitClient = typeof provider?.admitClient === 'function' ? provider.admitClient.bind(provider) : undefined;
+    if (providerName !== undefined && !admitClient) {
+      if (socketIp) this.decrementConnectionTracker(socketIp);
+      this.disconnectClient(socket, 'Join service unavailable.');
+      return;
+    }
+    if (admitClient || (this.options.blacklist.enabled && this.blacklist)) {
+      if (admitClient && this.checkingClients.length >= 512) {
+        if (socketIp) this.decrementConnectionTracker(socketIp);
+        this.disconnectClient(socket, 'Too many pending joins. Try again later.');
+        return;
+      }
       const configuration = this.options.blacklist;
-      this.sendCheckingIp(clientArgs);
-      let client = new BlacklistCheckClient({
-        blacklist: this.blacklist,
+      const client = new BlacklistCheckClient({
+        blacklist: configuration.enabled ? this.blacklist : undefined,
+        collectFullIdentity: !!admitClient,
         clientArgs,
       });
+      let preClientConnectionReleased = false;
+      const finishBlacklistCheck = (releasePreClientConnection: boolean): void => {
+        const index = this.checkingClients.indexOf(client);
+        if (index > -1) {
+          this.checkingClients.splice(index, 1);
+        }
+
+        if (releasePreClientConnection && !preClientConnectionReleased) {
+          preClientConnectionReleased = true;
+          if (typeof socketIp !== "undefined") {
+            this.decrementConnectionTracker(socketIp);
+          }
+        }
+      };
+
+      const accept = async (partial: Buffer, packets: RawPacket[]) => {
+        if (!admitClient) {
+          finishBlacklistCheck(false);
+          this.setupNewClient(clientArgs, partial, packets);
+          return;
+        }
+        let admitted: Client | undefined;
+        let rejected = false;
+        let stopWaiting!: () => void;
+        const stopped = new Promise<void>(resolve => { stopWaiting = resolve; });
+        const release = () => {
+          rejected = true;
+          stopWaiting();
+          finishBlacklistCheck(true);
+        };
+        const onError = () => socket.destroy();
+        const disconnect = (reason: string) => {
+          if (admitted) admitted.disconnect(reason);
+          else if (!rejected && !socket.destroyed) {
+            release();
+            this.disconnectClient(socket, reason, RawSocketWriteReason.BlacklistCheck);
+          }
+        };
+        socket.once('close', release);
+        socket.once('error', onError);
+        const deadline = setTimeout(() => disconnect('Join approval timed out. Please reconnect.'), ADMISSION_TIMEOUT_MS);
+        try {
+          const approval = admitClient({
+            ...client.character(), entryRoute: clientArgs.server.name,
+            socket, blacklistEnabled: configuration.enabled, disconnect,
+          });
+          const result = await Promise.race([approval, stopped]);
+          if (rejected || socket.destroyed || !socket.writable) return;
+          if (typeof result === 'string') {
+            disconnect(result);
+            return;
+          }
+          if (!result || typeof result !== 'object') throw new Error('Invalid admission result');
+          clientArgs.admission = result;
+          // The real backend assigns its own slot and requests a fresh character upload.
+          admitted = this.setupNewClient(clientArgs, undefined, [packets[0]]);
+          socket.off('close', release);
+          socket.off('error', onError);
+          finishBlacklistCheck(false);
+        } catch (error) {
+          this.logging.error(`Admission extension ${providerName} failed: ${ErrorHelper.toMessage(error)}`);
+          disconnect('Join service unavailable.');
+        } finally {
+          clearTimeout(deadline);
+        }
+      };
 
       client.setupCallbacks({
-        clientAcceptedCb: (bufferPacket: Buffer, packetsReceived: RawPacket[]) => {
-          const index = this.checkingClients.indexOf(client);
-          if (index > -1) {
-            this.checkingClients.splice(index, 1);
-          }
-          this.setupNewClient(clientArgs, bufferPacket, packetsReceived);
-        },
+        clientAcceptedCb: accept,
         clientBlacklistedCb: () => {
-          const index = this.checkingClients.indexOf(client);
-          if (index > -1) {
-            this.checkingClients.splice(index, 1);
-          }
+          finishBlacklistCheck(true);
           this.kickBlacklisted(clientArgs);
         },
         errorCheckingBlacklistCb: (bufferPacket: Buffer, packetsReceived: RawPacket[], e: Error) => {
           this.logging.error(`Error checking blacklist: ${ErrorHelper.toMessage(e)}`);
-          if (configuration.errorPolicy === "DenyJoining") {
-            const index = this.checkingClients.indexOf(client);
-            if (index > -1) {
-              this.checkingClients.splice(index, 1);
-            }
-            this.disconnectClient(socket, this.options.language.phrases.blacklistCheckError, RawSocketWriteReason.BlacklistCheck);
+          if (!configuration.enabled || configuration.errorPolicy === "DenyJoining") {
+            finishBlacklistCheck(true);
+            this.disconnectClient(
+              socket,
+              this.options.language.phrases.blacklistCheckError,
+              RawSocketWriteReason.BlacklistCheck,
+              makeDisconnectReason(DisconnectReasonCodes.BlacklistCheckError, ErrorHelper.toMessage(e))
+            );
           } else {
-            const index = this.checkingClients.indexOf(client);
-            if (index > -1) {
-              this.checkingClients.splice(index, 1);
-            }
-            this.setupNewClient(clientArgs, bufferPacket, packetsReceived);
+            void accept(bufferPacket, packetsReceived);
           }
         },
         packetErrorCheckingBlacklistCb: (e: Error) => {
           this.logging.error(`Packet error checking blacklist: ${ErrorHelper.toMessage(e)}`);
-          const index = this.checkingClients.indexOf(client);
-          if (index > -1) {
-            this.checkingClients.splice(index, 1);
+          finishBlacklistCheck(true);
+          this.disconnectClient(
+            socket,
+            this.options.language.phrases.blacklistCheckError,
+            RawSocketWriteReason.BlacklistCheck,
+            makeDisconnectReason(DisconnectReasonCodes.BlacklistCheckError, ErrorHelper.toMessage(e))
+          );
+        },
+        socketErrorCb: (e: Error) => {
+          if (this.options.log.checkingClientError) {
+            this.logging.error(`Blacklist check socket error: ${ErrorHelper.toMessage(e)}`);
           }
-          this.disconnectClient(socket, this.options.language.phrases.blacklistCheckError, RawSocketWriteReason.BlacklistCheck);
+          finishBlacklistCheck(true);
+          socket.destroy();
+        },
+        timeoutCb: () => {
+          if (this.options.log.checkingClientTimeouts) {
+            this.logging.warn(`Blacklist check socket timed out: ${getProperIP(socket.remoteAddress) ?? "unknown"}`);
+          }
+          finishBlacklistCheck(true);
+          this.disconnectClient(
+            socket,
+            this.options.language.phrases.blacklistCheckError,
+            RawSocketWriteReason.BlacklistCheck,
+            makeDisconnectReason(DisconnectReasonCodes.ClientSocketTimeout, "blacklist pre-auth socket timed out")
+          );
         },
         disconnectCb: () => {
-          const index = this.checkingClients.indexOf(client);
-          if (index > -1) {
-            this.checkingClients.splice(index, 1);
-          }
-          if (typeof socketIp !== "undefined") {
-            this.decrementConnectionTracker(socketIp);
-          }
+          finishBlacklistCheck(true);
         }
       });
       this.checkingClients.push(client);
@@ -521,6 +723,7 @@ export class ListenServer {
     if (bufferPacket !== undefined) {
       client.handleDataSend(bufferPacket);
     }
+    this.tcpRttMonitor?.register(client);
     this.extensionClientConnectEvent(client);
     return client;
   }
@@ -532,37 +735,15 @@ export class ListenServer {
    * @return Whether or not the ip is blacklisted
    */
   private kickBlacklisted(client: ClientArgs): void {
-    this.disconnectClient(client.socket, this.options.language.phrases.blacklisted, RawSocketWriteReason.BlacklistCheck);
+    this.disconnectClient(
+      client.socket,
+      this.options.language.phrases.blacklisted,
+      RawSocketWriteReason.BlacklistCheck,
+      makeDisconnectReason(DisconnectReasonCodes.Blacklisted, "client is blacklisted")
+    );
 
     if (this.options.log.clientBlocked) {
       this.logging.info(`${process.pid}] Client: ${getProperIP(client.socket.remoteAddress)} was blocked from joining.`);
-    }
-  }
-
-  /**
-   * Tells the client that its information is being checked
-   *
-   * @param client The client whose information is being checked
-   */
-  private sendCheckingIp(client: ClientArgs): void {
-    const msg = "Checking access...";
-    let statusPacket = StatusPacket.toBuffer({
-      max: 0,
-      text: new NetworkText(0, msg),
-      flags: {
-        hideStatusTextPercent: true,
-        statusTextHasShadows: true,
-        runCheckBytes: false
-      }
-    })
-
-    switch (statusPacket.TAG) {
-      case "Ok":
-        this.writeToSocketWithHooks(client.socket, statusPacket._0, RawSocketWriteReason.BlacklistCheck, client);
-        break;
-      case "Error":
-        this.logging.error(`Error creating status packet: ${statusPacket._0}`);
-        break;
     }
   }
 
@@ -592,6 +773,10 @@ export class ListenServer {
    */
   private hookSocketTimeout(socket: Net.Socket, client: Client): void {
     socket.once('timeout', () => {
+      client.setDimensionsDisconnectReason(makeDisconnectReason(
+        DisconnectReasonCodes.ClientSocketTimeout,
+        "client socket timed out"
+      ));
       if (this.options.log.clientTimeouts) {
         this.logging.warn(`Socket Timeout: ${client.getName()} ${client.ID}`);
       }
@@ -668,6 +853,38 @@ export class ListenServer {
     }
   }
 
+  private getClientCountAfterDisconnect(client: Client): number | "unknown" {
+    const details = this.serversDetails[client.server.name];
+    if (!details) {
+      return "unknown";
+    }
+
+    const pendingDecrement = client.countIncremented ? 1 : 0;
+    return Math.max(0, details.clientCount - pendingDecrement);
+  }
+
+  private logDimensionsDisconnect(
+    ip: string | undefined,
+    serverName: string,
+    clientCount: number | "unknown",
+    reason: DisconnectReason
+  ): void {
+    if (!this.options.log.clientDisconnect) {
+      return;
+    }
+
+    const clientIp = getProperIP(ip) ?? "unknown";
+    const logMessage = `[${process.pid}] Client: ${clientIp} disconnected from Dimensions (${formatDisconnectReason(reason)}) ${serverName}: ${clientCount}]`;
+    this.logging.info(logMessage, {
+      disconnectScope: "dimensions",
+      reasonCode: reason.code,
+      reasonDetail: reason.detail,
+      clientIp,
+      serverName,
+      clientCount,
+    });
+  }
+
   /**
    * Hook the socket close and pass it into the client object
    *
@@ -686,9 +903,10 @@ export class ListenServer {
           this.decrementConnectionTracker(ip);
         }
         if (this.options.log.clientDisconnect) {
-          const logMessage = `[${process.pid}] Client: ${getProperIP(ip)} disconnected ${client.server.name}: ${this.serversDetails[client.server.name].clientCount - 1}]`;
-          this.logging.info(logMessage);
+          const serverName = client.server.name || "unknown";
+          this.logDimensionsDisconnect(ip, serverName, this.getClientCountAfterDisconnect(client), client.getDimensionsDisconnectReason());
         }
+        this.tcpRttMonitor?.unregister(client);
         client.handleClose();
         for (let i: number = 0; i < this.clients.length; i++) {
           if (this.clients[i].ID === client.ID) {

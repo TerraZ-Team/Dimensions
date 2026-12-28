@@ -4,13 +4,13 @@ import NPC from './npc.js';
 import TerrariaServer from './terrariaserver.js';
 import Client from './client.js';
 import RawPacket from './packets/rawpacket.js';
-import * as Net from 'net';
 import Item from './item.js';
 import Player from './player.js';
 import ClientState from './clientstate.js';
 import ErrorHelper from './errorhelper.js';
+import { DisconnectReasonCodes, makeDisconnectReason } from './disconnectreason.js';
 
-import { WorldInfoPacket, PlayerInfoPacket, NpcUpdatePacket, ItemDropUpdatePacket, PlayerSpawnPacket, NetModuleLoadPacket, DisconnectPacket, PlayerActivePacket, PlayerInventorySlotPacket, DimensionsUpdatePacket, Parser, } from "terraria-packet";
+import { WorldInfoPacket, PlayerInfoPacket, NpcUpdatePacket, ItemDropUpdatePacket, ItemDropClearPacket, PlayerSpawnPacket, NetModuleLoadPacket, DisconnectPacket, PlayerActivePacket, PlayerInventorySlotPacket, DimensionsUpdatePacket, PingPacket, Parser, } from "terraria-packet";
 import NetworkText from '@popstarfreas/packetfactory/networktext';
 import PacketWriter from '@popstarfreas/packetfactory/packetwriter';
 
@@ -29,7 +29,6 @@ export enum PacketSource {
  */
 class TerrariaServerPacketHandler {
   private currentServer!: TerrariaServer;
-  private socket?: Net.Socket;
   //private index = 0;
 
   /**
@@ -109,16 +108,6 @@ class TerrariaServerPacketHandler {
       return null;
     }
 
-    // The old parser assigns unrelated layouts to these protocol 329 notifications.
-    // They carry no proxy state. Preserve the original bytes and both extension hooks.
-    if (server.client.version === "Terraria329") {
-      const module = packet.packetType === PacketTypes.LoadNetModule && packet.data.length >= 5
-        ? packet.data.readUInt16LE(3) : -1;
-      if (packet.packetType === PacketTypes.ServerInfo || module === 6 || module === 10) {
-        return this.runPostHandlers(server, packet, source) ? null : packet.data;
-      }
-    }
-
     // Parse everything except TileSectionSend because that is a big packet
     const parsedResult = Parser.parse(packet.data, true, [
       "TileSectionSend"
@@ -182,6 +171,9 @@ class TerrariaServerPacketHandler {
           case "ItemDropUpdate":
             handled = this.handleUpdateItemDrop(parsed._0);
             break;
+          case "ItemDropClear":
+            handled = this.handleClearItemDrop(parsed._0);
+            break;
           case "PlayerActive":
             handled = this.handlePlayerActive(parsed._0);
             break;
@@ -224,9 +216,19 @@ class TerrariaServerPacketHandler {
 
     let reason = new NetworkText(0, "Unknown Reason");
     reason = new NetworkText(disconnect.reason.mode, disconnect.reason.text);
+    this.currentServer.setDisconnectReason(makeDisconnectReason(
+      DisconnectReasonCodes.ServerDisconnectPacket,
+      reason.text
+    ));
 
     if (!client.ingame) {
+      client.wasKicked = true;
+      client.connected = false;
       client.disconnect(reason);
+      if (!this.currentServer.socket.destroyed) {
+        this.currentServer.socket.destroy();
+      }
+      return true;
     } else {
       var color = "C8FF00";
       var message = client.options.language.phrases.dimensionDisconnectedYou;
@@ -251,8 +253,8 @@ class TerrariaServerPacketHandler {
       client.wasKicked = true;
       client.connected = false;
 
-      if (this.socket) {
-        this.socket.destroy();
+      if (!this.currentServer.socket.destroyed) {
+        this.currentServer.socket.destroy();
       }
     }
 
@@ -263,10 +265,11 @@ class TerrariaServerPacketHandler {
    * Passes on the real IP of the client to the server
    *
    * @param packet The continue connecting packet
-   * @return Whether or not the packet was handled (and should not be sent)
+   * @return Whether or not this packet was handled (and should not be sent)
    */
   private handleContinueConnecting(playerId: number): boolean {
     this.currentServer.client.player.id = playerId;
+    this.currentServer.client.playerIdAssigned = true;
 
     // Send IP Address
     if (!this.currentServer.isVanilla) {
@@ -287,7 +290,7 @@ class TerrariaServerPacketHandler {
    * Restores player data and updates the SSC tracking
    *
    * @param packet The world info packet
-   * @return Whether or not the packet was handled (and should not be sent)
+   * @return Whether or not this packet was handled (and should not be sent)
    */
   private handleWorldInfo(worldInfo: WorldInfoPacket.t): boolean {
     this.currentServer.isSSC = worldInfo.eventInfo.serverSidedCharacters;
@@ -340,6 +343,8 @@ class TerrariaServerPacketHandler {
    */
   private handleCompleteConnectionAndSpawn(): boolean {
     let server: TerrariaServer = this.currentServer;
+    const completedDimensionSwitch = server.client.state === ClientState.FinalisingSwitch;
+
     if (this.currentServer.client.state === ClientState.FinalisingSwitch) {
       this.currentServer.client.state = ClientState.FinishinedSendingInventory;
       let spawnPlayer = PlayerSpawnPacket.toBuffer({
@@ -367,12 +372,19 @@ class TerrariaServerPacketHandler {
       }
     }
 
-
+    // Fully connected handlers may immediately transfer an admitted player.
+    server.client.ingame = true;
     if (server.client.state === ClientState.FinishinedSendingInventory) {
       server.client.state = ClientState.FullyConnected;
       server.client.sendWaitingPackets();
       server.sendWaitingPackets();
       server.client.sendExtraInformation();
+
+      // I have seen that dimension switching causes the client to stop sending pings,
+      // this addresses that by triggering the client to send them again
+      if (completedDimensionSwitch) {
+        this.sendDimensionSwitchPingResponse(server);
+      }
 
       for (let key in server.client.globalHandlers.extensions) {
         const e = server.client.globalHandlers.extensions[key];
@@ -390,8 +402,24 @@ class TerrariaServerPacketHandler {
       }
     }
 
-    this.currentServer.client.ingame = true;
     return false;
+  }
+
+  private sendDimensionSwitchPingResponse(server: TerrariaServer): void {
+    const ping = PingPacket.toBuffer(undefined);
+    if (ping.TAG === "Error") {
+      server.client.logging.error(`Error creating dimension switch ping packet: ${ping._0}`);
+      return;
+    }
+
+    const packet = {
+      packetType: PacketTypes.Ping,
+      data: ping._0,
+    };
+    const processedData = server.getPacketHandler().handlePacket(server, packet, PacketSource.Dimensions);
+    if (processedData !== null) {
+      server.client.sendDirect(processedData);
+    }
   }
 
   /**
@@ -419,13 +447,14 @@ class TerrariaServerPacketHandler {
             return true;
           case "SwitchServerManual":
             const currentServerIp = this.currentServer.socket.remoteAddress;
-            let ip = dimensionsUpdate._0;
-            const port: number = dimensionsUpdate._1;
+            let ip = dimensionsUpdate._0.ip;
+            const port: number = dimensionsUpdate._0.port;
             if (ip === "127.0.0.1" && typeof currentServerIp !== "undefined") {
               ip = currentServerIp;
             }
+            const serverName = dimensionsUpdate._0.serverName ?? `${ip}:${port}`;
             this.currentServer.client.changeServer({
-              name: `${ip}:${port}`,
+              name: serverName,
               serverIP: ip,
               serverPort: port,
               hidden: false,
@@ -444,10 +473,10 @@ class TerrariaServerPacketHandler {
    * Tracks whether an NPC is alive or not, so it can be cleared when the player switches Dimensions
    *
    * @param packet The NPC Update
-   * @return Whether or not the packet has been handled (and should not be sent)
+   * @return Whether or not the packet has been handled (and is not to be sent)
    */
   private handleNPCUpdate(npcUpdate: NpcUpdatePacket.t): boolean {
-    const { npcSlotId, npcTypeId, life } = npcUpdate;
+    const { npcSlotId, generation, npcTypeId, life } = npcUpdate;
 
     let zeroLife = false;
     if (life != "Max") {
@@ -458,8 +487,9 @@ class TerrariaServerPacketHandler {
     } else {
       let npc: NPC | undefined = this.currentServer.entityTracking.NPCs[npcSlotId]
       if (npc === undefined) {
-        this.currentServer.entityTracking.NPCs[npcSlotId] = new NPC(npcSlotId, npcTypeId, life === "Max" ? 1 : life._0);
+        this.currentServer.entityTracking.NPCs[npcSlotId] = new NPC(npcSlotId, npcTypeId, life === "Max" ? 1 : life._0, generation);
       } else {
+        npc.generation = generation;
         npc.life = life === "Max" ? 1 : life._0;
         npc.type = npcTypeId;
       }
@@ -476,11 +506,12 @@ class TerrariaServerPacketHandler {
    */
   private handleUpdateItemDrop(itemDropUpdate: ItemDropUpdatePacket.t): boolean {
     const { itemDropId, stack, prefix, itemId } = itemDropUpdate;
-    if (itemDropId > 0) {
-      this.currentServer.entityTracking.items[itemDropId] = new Item(itemDropId, stack, prefix, itemId);
-    } else {
-      this.currentServer.entityTracking.items[itemDropId] = undefined;
-    }
+    this.currentServer.entityTracking.items[itemDropId] = new Item(itemDropId, stack, prefix, itemId);
+    return false;
+  }
+
+  private handleClearItemDrop(itemDropClear: ItemDropClearPacket.t): boolean {
+    this.currentServer.entityTracking.items[itemDropClear.itemDropId] = undefined;
     return false;
   }
 
@@ -511,12 +542,7 @@ class TerrariaServerPacketHandler {
     const { playerId } = inventorySlot;
     if (playerId === this.currentServer.client.player.id) {
       if (this.currentServer.client.state !== ClientState.FullyConnected) {
-        this.currentServer.packetQueue.push({
-          rawPacket: {
-            data: rawPacket.data,
-            packetType: rawPacket.packetType
-          }
-        });
+        this.currentServer.queuePacketBeforeClientReady(rawPacket);
         handled = true;
       }
     }
@@ -525,6 +551,13 @@ class TerrariaServerPacketHandler {
   }
 
   private handlePlayerInfo(playerInfo: PlayerInfoPacket.t, rawPacket: RawPacket): boolean {
+    const identity = this.currentServer.client.admission?.lockedIdentity;
+    if (identity && playerInfo.playerId === this.currentServer.client.player.id && playerInfo.name !== identity.name) {
+      const restored = PlayerInfoPacket.toBuffer({ ...playerInfo, name: identity.name });
+      if (restored.TAG !== "Ok") return true;
+      rawPacket.data = restored._0;
+      return false;
+    }
     const nameMismatchesRequireRewrite = this.currentServer.client.options.nameChanges?.mode === "rewrite";
     const isAboutCurrentClient = playerInfo.playerId === this.currentServer.client.player.id;
     const isMismatchedName = this.currentServer.client.player.name !== playerInfo.name;

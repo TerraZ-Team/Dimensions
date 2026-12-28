@@ -68,17 +68,26 @@ options:
       terrariaServerPort: 7777
       hasServerPassword: false
       maxPlayers: 400
-      version: "1.4.3.6"
+      version: "1.4.6"
+
+  # Measures proxy-to-client TCP RTT using OS TCP socket info.
+  # Requires a supported native addon build for the current platform.
+  tcpRtt:
+    enabled: false
+    sampleIntervalMs: 2000
+    exportToServers: true
+    restApiEndpoint: true
+    pingCommandPassThrough: false
 
   # Whether or not to block invisibility buff.
   # This was added here because TShock's version is broken
   blockInvis: false
 
-  # Whether or not to use a blacklist (http service) (for blocking vpn, etc)
+  # Whether or not to use a blacklist (HTTPS service) (for blocking vpn, etc)
   blacklist:
     enabled: false
     hostname: "127.0.0.1"
-    port: 19222
+    port: 443
     apiKey: ""
     path: "/blacklisted"
     errorPolicy: "AllowJoining"
@@ -112,7 +121,8 @@ options:
   # Whether to limit creation of connections
   connectionRateLimit:
     enabled: false
-    connectionRateLimitPerIP: 10  # num of new connections per second per ip
+    connectionRateLimitPerIP: 1  # num of new connections per window per ip
+    connectionRateLimitWindowSeconds: 10
 
   # Whether to use redis for detached reloading
   redis:
@@ -122,6 +132,9 @@ options:
 
   # Whether to automatically reload servers when config is changed
   hotReload: false
+
+  # Stop accepting new connections on SIGTERM and exit once existing players leave.
+  drainOnSigterm: false
 
   # Prevents a server from changing client's name in dimensions
   # modes:
@@ -156,6 +169,10 @@ options:
   # - dimensionsCommandName
   # - specifyADimensionToTravel
   # - dimensionDropped
+  # - connectionRateLimitExceeded
+  # - noServersAvailable
+  # - currentTcpRtt
+  # - tcpRttUnavailable
   #
   # Example:
   # languageOverrides:

@@ -1,4 +1,4 @@
-import { BuffersPackets, getPacketsFromBuffer } from './utils.js';
+import { BuffersPackets, getPacketsFromBuffer, getProperIP } from './utils.js';
 import terrariaServerPacketHandler, { PacketSource } from './terrariaserverpackethandler.js';
 import PacketTypes from './packettypes.js';
 import Client from './client.js';
@@ -8,10 +8,20 @@ import RawPacket from './packets/rawpacket.js';
 import Entities from './entities.js';
 import ClientState from './clientstate.js';
 import ErrorHelper from './errorhelper.js';
+import {
+  DisconnectReason,
+  DisconnectReasonCodes,
+  formatDisconnectReason,
+  makeDisconnectReason,
+  serverSocketErrorReason,
+} from './disconnectreason.js';
+import { MAX_PRE_READY_QUEUE_BYTES, MAX_PRE_READY_QUEUE_PACKETS } from './prereadyqueuelimits.js';
 
 interface PacketQueueItem {
   rawPacket: RawPacket,
 }
+
+const PRE_READY_QUEUE_LIMIT_REASON = "Backend sent too many packets before client completed connection";
 
 /* Used to track information specific to the current server that a client is on
  * as well as pass received data from the TerrariaServer to the handlers */
@@ -31,7 +41,10 @@ class TerrariaServer {
   public entityTracking!: Entities;
   public isSSC!: boolean;
   public packetQueue!: PacketQueueItem[];
+  private pendingPacketHook = false;
   private bufferPacket!: Buffer;
+  private packetQueueBytes!: number;
+  private disconnectReason: DisconnectReason | null = null;
 
   constructor(socket: Net.Socket, client: Client) {
     this.socket = socket;
@@ -49,6 +62,7 @@ class TerrariaServer {
       y: 0
     };
     this.bufferPacket = Buffer.allocUnsafe(0);
+    this.pendingPacketHook = false;
     this.afterClosed = null;
     this.entityTracking = {
       items: [],
@@ -58,6 +72,8 @@ class TerrariaServer {
     };
     this.isSSC = false;
     this.packetQueue = [];
+    this.packetQueueBytes = 0;
+    this.disconnectReason = null;
   }
 
   public getPacketHandler(): terrariaServerPacketHandler {
@@ -104,6 +120,10 @@ class TerrariaServer {
       if (entireDataInfo.type === "InvalidPacketLength") {
         this.client.logging.error(`Terraria Server Packet Length Error: Received Packet Length ${entireDataInfo.length}`);
         this.client.sendChatMessage("Disconnected from dimension due to a packet length error. Please try again.");
+        this.setDisconnectReason(makeDisconnectReason(
+          DisconnectReasonCodes.ServerInvalidPacketLength,
+          `backend sent invalid packet length ${entireDataInfo.length}`
+        ));
         this.client.disconnectFromServer();
         return
       }
@@ -111,32 +131,37 @@ class TerrariaServer {
       // Update buffer packet to the new incomplete packet (if any)
       this.bufferPacket = entireDataInfo.bufferPacket;
 
-      // The hex string of the allowed packets to send to the client
-      let allowedPackets: Buffer[] = [];
-
-      // Inspect and handle each packet
-      let packets: RawPacket[] = entireDataInfo.packets;
-      packets.forEach((packet: RawPacket) => {
+      // Forward each packet before handling the next one. A later packet's
+      // handler may send a synthetic response directly to the client.
+      let consumed = 0;
+      for (const packet of entireDataInfo.packets) {
+        consumed += packet.data.length;
         try {
-          const buf = this.getPacketHandler().handlePacket(this, packet, PacketSource.TerrariaServer);
-          //const buf = packet.data;
-          if (buf !== null) {
-            allowedPackets.push(buf);
+          const decision = this.client.admission?.handleServerPacket?.(this, packet);
+          if (decision && typeof decision !== 'boolean') {
+            // Later packets (including a partial frame) may already be in this TCP read.
+            const socket = this.socket;
+            this.pendingPacketHook = true;
+            socket.pause();
+            const remaining = entireData.subarray(consumed);
+            this.bufferPacket = Buffer.alloc(0);
+            void decision.then(handled => {
+              if (socket.destroyed || this.socket !== socket || this.client.disconnecting) return;
+              this.pendingPacketHook = false;
+              if (!handled && !this.forwardPacket(packet)) return;
+              if (remaining.length) this.handleData(remaining);
+              // A later asynchronous hook in the same read owns the pause now.
+              if (!this.pendingPacketHook) socket.resume();
+            }).catch(() => {
+              if (this.socket === socket && !socket.destroyed) this.client.disconnect('Join service unavailable.');
+            });
+            return;
           }
+          if (!decision && !this.forwardPacket(packet)) return;
         } catch (e) {
-          if (this.client.options.log.tServerError) {
-            this.client.logging.error(`TS handle packet error. PacketType: ${PacketTypes[packet.packetType]} (${packet.packetType}): ${ErrorHelper.toMessage(e)}. Data: ${packet.data.toString("hex")}`);
-          }
-        }
-      });
-
-      if (allowedPackets.length > 0) {
-        if (!this.client.socket.destroyed && this.client.socket.writable) {
-          for (const buf of allowedPackets) {
-            this.client.sendDirect(buf);
-          }
-        } else {
-          this.socket.destroy();
+          this.client.logging.error(`Backend admission handler failed: ${ErrorHelper.toMessage(e)}`);
+          this.client.disconnect('Join service unavailable.');
+          return;
         }
       }
     } catch (e) {
@@ -144,6 +169,29 @@ class TerrariaServer {
         this.client.logging.error(`TS Handle Data Error: ${ErrorHelper.toMessage(e)}`);
       }
     }
+  }
+
+  private forwardPacket(packet: RawPacket): boolean {
+    try {
+      const buf = this.getPacketHandler().handlePacket(this, packet, PacketSource.TerrariaServer);
+      if (buf !== null) {
+        if (!this.client.socket.destroyed && this.client.socket.writable) {
+          this.client.sendDirect(buf);
+        } else {
+          this.setDisconnectReason(makeDisconnectReason(
+            DisconnectReasonCodes.ClientDisconnectedFromDimensions,
+            "client socket was already closed"
+          ));
+          this.socket.destroy();
+          return false;
+        }
+      }
+    } catch (e) {
+      if (this.client.options.log.tServerError) {
+        this.client.logging.error(`TS handle packet error. PacketType: ${PacketTypes[packet.packetType]} (${packet.packetType}): ${ErrorHelper.toMessage(e)}. Data: ${packet.data.toString("hex")}`);
+      }
+    }
+    return true;
   }
 
   /* Sends any queued packets from the connection phase to the client */
@@ -157,7 +205,39 @@ class TerrariaServer {
       }
 
       this.packetQueue = [];
+      this.packetQueueBytes = 0;
     }
+  }
+
+  public queuePacketBeforeClientReady(rawPacket: RawPacket): boolean {
+    if (this.socket.destroyed || this.client.disconnecting) {
+      return false;
+    }
+
+    const nextBytes = this.packetQueueBytes + rawPacket.data.length;
+    if (this.packetQueue.length >= MAX_PRE_READY_QUEUE_PACKETS || nextBytes > MAX_PRE_READY_QUEUE_BYTES) {
+      this.rejectPreReadyPacketQueue();
+      return false;
+    }
+
+    this.packetQueue.push({
+      rawPacket: {
+        data: rawPacket.data,
+        packetType: rawPacket.packetType
+      }
+    });
+    this.packetQueueBytes = nextBytes;
+    return true;
+  }
+
+  private rejectPreReadyPacketQueue(): void {
+    this.packetQueue = [];
+    this.packetQueueBytes = 0;
+    this.setDisconnectReason(makeDisconnectReason(
+      DisconnectReasonCodes.ServerSocketError,
+      PRE_READY_QUEUE_LIMIT_REASON
+    ));
+    this.client.disconnectFromServer();
   }
 
   /* Calls all server disconnect pre-handlers from extensions
@@ -219,7 +299,7 @@ class TerrariaServer {
     this.client.connected = false;
 
     try {
-      if (this.client.countIncremented) {
+      if (this.client.countIncremented && this.client.serversDetails[this.name]) {
         this.client.serversDetails[this.name].clientCount--;
         this.client.countIncremented = false;
       }
@@ -229,11 +309,14 @@ class TerrariaServer {
       }
     }
 
-    if (this.client.options.log.tServerDisconnect) {
-      this.client.logging.info(`TerrariaServer socket closed. [${this.name}]`);
-    }
+    this.logDisconnect();
 
     if (this.handledByPreCloseHandlers()) {
+      return;
+    }
+
+    if (this.client.disconnecting) {
+      this.client.state = ClientState.Disconnected;
       return;
     }
 
@@ -272,11 +355,15 @@ class TerrariaServer {
    * 
    * TODO: Handle non-refused errors when the host itself is offline */
   public handleError(error: Error): void {
-    let matches: RegExpMatchArray | null = / E([A-z]*?) /.exec(error.message);
-    let type: string = matches !== null && matches.length > 1 ? matches[1] : "";
+    this.setDisconnectReason(serverSocketErrorReason(error));
+    let type: string = (error as Error & { code?: unknown }).code as string;
+    if (typeof type !== "string") {
+      let matches: RegExpMatchArray | null = / E([A-z]*?) /.exec(error.message);
+      type = matches !== null && matches.length > 1 ? matches[1] : "";
+    }
     let serverDetails = this.client.serversDetails[this.name];
 
-    if (type === "CONNREFUSED" || type === "TIMEDOUT") {
+    if (serverDetails && (type === "ECONNREFUSED" || type === "ETIMEDOUT" || type === "CONNREFUSED" || type === "TIMEDOUT")) {
       if (!serverDetails.disabled && ++serverDetails.failedConnAttempts >= 3) {
         serverDetails.disabled = true;
         serverDetails.disabledTimeout = setTimeout(() => {
@@ -289,6 +376,47 @@ class TerrariaServer {
     if (this.client.options.log.tServerError) {
       this.client.logging.error(`TerrariaServer Socket Error: ${ErrorHelper.toMessage(error)}`);
     }
+  }
+
+  public setDisconnectReason(reason: DisconnectReason, overwrite = false): void {
+    if (overwrite || this.disconnectReason === null) {
+      this.disconnectReason = reason;
+    }
+  }
+
+  private getDisconnectReason(): DisconnectReason {
+    return this.disconnectReason ?? makeDisconnectReason(
+      DisconnectReasonCodes.ServerSocketClosed,
+      "backend socket closed"
+    );
+  }
+
+  private getClientCountForLog(): number | "unknown" {
+    const details = this.client.serversDetails[this.name];
+    if (!details) {
+      return "unknown";
+    }
+
+    return Math.max(0, details.clientCount);
+  }
+
+  public logDisconnect(reason: DisconnectReason = this.getDisconnectReason()): void {
+    if (!this.client.options.log.tServerDisconnect) {
+      return;
+    }
+
+    const ip = getProperIP(this.client.ip || this.client.socket.remoteAddress) ?? "unknown";
+    const serverName = this.name || "unknown";
+    const clientCount = this.getClientCountForLog();
+    const logMessage = `[${process.pid}] Client: ${ip} disconnected from dimension (${formatDisconnectReason(reason)}) ${serverName}: ${clientCount}]`;
+    this.client.logging.info(logMessage, {
+      disconnectScope: "dimension",
+      reasonCode: reason.code,
+      reasonDetail: reason.detail,
+      clientIp: ip,
+      serverName,
+      clientCount,
+    });
   }
 }
 
