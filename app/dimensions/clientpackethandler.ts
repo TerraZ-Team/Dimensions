@@ -1,4 +1,5 @@
 import Item from './item.js';
+import PacketTypes from './packettypes.js';
 import Client from './client.js';
 import RawPacket from './packets/rawpacket.js';
 import { Command } from './clientcommandhandler.js';
@@ -68,6 +69,13 @@ class ClientPacketHandler {
     }
 
     let handled: boolean = false;
+
+    // The pinned parser predates Terraria329's platform report. It is optional metadata,
+    // never a source of identity. Do not log the platform account fields on malformed input.
+    if (client.version === "Terraria329" && rawPacket.packetType === PacketTypes.PlayerPlatformInfo) {
+      if (!validPlatformReport(rawPacket.data, client.player.id)) return null;
+      return this.runPostHandlers(client, rawPacket) ? null : rawPacket.data;
+    }
 
     const parsedResult = Parser.parse(rawPacket.data, false);
     if (parsedResult.TAG === "Error") {
@@ -425,6 +433,26 @@ class ClientPacketHandler {
     return false;
   }
 
+}
+
+// Slot, platform, .NET length-prefixed account id, optional Nintendo display name, host flag.
+function validPlatformReport(data: Buffer, slot: number): boolean {
+  if (data.length < 7 || data.readUInt16LE(0) !== data.length ||
+      data[2] !== PacketTypes.PlayerPlatformInfo || data[3] !== slot || data[4] > 7) return false;
+  let offset = 5;
+  const fields = data[4] === 5 ? 2 : 1;
+  for (let field = 0; field < fields; field++) {
+    let length = 0;
+    for (let shift = 0; ; shift += 7) {
+      if (shift > 14 || offset >= data.length) return false;
+      const part = data[offset++];
+      length |= (part & 127) << shift;
+      if ((part & 128) === 0) break;
+    }
+    offset += length;
+    if (offset >= data.length) return false;
+  }
+  return offset + 1 === data.length && data[offset] <= 1;
 }
 
 export default ClientPacketHandler;

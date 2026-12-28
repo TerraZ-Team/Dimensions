@@ -109,6 +109,16 @@ class TerrariaServerPacketHandler {
       return null;
     }
 
+    // The old parser assigns unrelated layouts to these protocol 329 notifications.
+    // They carry no proxy state. Preserve the original bytes and both extension hooks.
+    if (server.client.version === "Terraria329") {
+      const module = packet.packetType === PacketTypes.LoadNetModule && packet.data.length >= 5
+        ? packet.data.readUInt16LE(3) : -1;
+      if (packet.packetType === PacketTypes.ServerInfo || module === 6 || module === 10) {
+        return this.runPostHandlers(server, packet, source) ? null : packet.data;
+      }
+    }
+
     // Parse everything except TileSectionSend because that is a big packet
     const parsedResult = Parser.parse(packet.data, true, [
       "TileSectionSend"
